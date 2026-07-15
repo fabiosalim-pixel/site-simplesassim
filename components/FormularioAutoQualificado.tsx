@@ -280,8 +280,7 @@ export default function FormularioAutoQualificado() {
     setStatus("loading");
 
     try {
-      // PASSO 1 (envio) — gravar o lead PRIMEIRO (sem depender do upload).
-      // Se o upload falhar lá na frente, o lead já está salvo de qualquer forma.
+      // PASSO 1 (envio) — montar os detalhes do lead.
       const detalhes: Record<string, unknown> =
         fluxo === "renovacao"
           ? {
@@ -306,27 +305,14 @@ export default function FormularioAutoQualificado() {
 
       const utms = getUtms();
 
-      const { data: leadInserido, error: leadError } = await supabase
-        .from("leads")
-        .insert({
-          nome: nome.trim(),
-          telefone,
-          email: email.trim() || null,
-          tipo_seguro: "Seguro Auto",
-          origem: "Site",
-          consentimento_lgpd: true,
-          apolice_path: null,
-          detalhes,
-          ...utms,
-        })
-        .select("id")
-        .single();
+      // PASSO 2 (envio) — upload do PDF ANTES do INSERT.
+      // Motivo: a RLS da tabela leads permite apenas INSERT para anon
+      // (sem SELECT/UPDATE). Um único INSERT "cego", já com o resultado do
+      // upload embutido, respeita a policy e mantém os leads privados (LGPD).
+      // Falha de upload NÃO derruba o envio: só registra a flag em detalhes.
+      let apolicePath: string | null = null;
 
-      if (leadError) throw leadError;
-
-      // PASSO 2 (envio) — upload do PDF é secundário. Se falhar, o lead já existe;
-      // só registramos a falha em "detalhes" e seguimos sem derrubar o envio.
-      if (fluxo === "renovacao" && arquivo && leadInserido) {
+      if (fluxo === "renovacao" && arquivo) {
         const nomeSeguro = arquivo.name.replace(/[^a-zA-Z0-9.\-_]/g, "_");
         const path = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${nomeSeguro}`;
         const { data: uploadData, error: uploadError } = await supabase.storage
@@ -334,23 +320,29 @@ export default function FormularioAutoQualificado() {
           .upload(path, arquivo, { contentType: "application/pdf" });
 
         if (uploadError) {
-          // Não interrompe o fluxo: o lead já foi salvo no Passo 1.
           sendGAEvent("event", "file_upload", { resultado: "falha" });
-          await supabase
-            .from("leads")
-            .update({
-              detalhes: { ...detalhes, upload_apolice_falhou: true },
-            })
-            .eq("id", leadInserido.id);
+          detalhes.upload_apolice_falhou = true;
         } else {
           sendGAEvent("event", "file_upload", { resultado: "sucesso" });
-          const apolicePath = uploadData?.path ?? path;
-          await supabase
-            .from("leads")
-            .update({ apolice_path: apolicePath })
-            .eq("id", leadInserido.id);
+          apolicePath = uploadData?.path ?? path;
         }
       }
+
+      // PASSO 3 (envio) — um único INSERT, sem RETURNING (.select) e sem
+      // UPDATE posterior — exatamente o que a policy insert_publico permite.
+      const { error: leadError } = await supabase.from("leads").insert({
+        nome: nome.trim(),
+        telefone,
+        email: email.trim() || null,
+        tipo_seguro: "Seguro Auto",
+        origem: "Site",
+        consentimento_lgpd: true,
+        apolice_path: apolicePath,
+        detalhes,
+        ...utms,
+      });
+
+      if (leadError) throw leadError;
 
       sendGAEvent("event", "gerar_lead", {
         tipo_seguro: "Seguro Auto",
